@@ -1,9 +1,17 @@
 name: Release
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
   push:
     tags: ['v*']
 permissions:
   contents: read
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 jobs:
   build:
     strategy:
@@ -25,6 +33,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
       - shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -33,7 +43,7 @@ jobs:
           set -eu
           rustup target add "$TARGET"
           cargo build --locked --release --target "$TARGET"
-          name="gmvault-web-$GITHUB_REF_NAME-$PLATFORM"
+          name="gmvault-web-$RELEASE_TAG-$PLATFORM"
           mkdir "$name" dist
           cp README.md LICENSE "$name/"
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -74,6 +84,6 @@ jobs:
         run: |
           cd dist
           sha256sum *.zip *.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "GMVault Web $GITHUB_REF_NAME" \
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "GMVault Web $RELEASE_TAG" \
             --notes "Browse GMVault folders or SQLite archives locally. Includes full-text and attachment search, Trash and Restore, import and export. Extract the archive for your OS and follow README.md. Binaries are unsigned." *
