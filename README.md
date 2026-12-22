@@ -59,11 +59,36 @@ On macOS or Linux use `python3` and `./gmvault-web`.
 
 Use a current stable Rust toolchain with a C compiler for bundled SQLite. Run `cargo build --release`. The standalone binary in target/release embeds the web interface.
 
+## Render email
+
+Messages open in plain text. Choose **Render email** to see the HTML layout and embedded images in a sandboxed preview. **Show plain text** returns to the original view. Both folder and database mode read the original message on demand, including in existing archives.
+
+**Load external images** lets the browser contact image hosts for this message, which can reveal that you opened it. Use **Settings** beside the search box to choose **Render HTML by default** and **Load external images by default** independently. Both start off. The external image preference applies to automatic previews and manually rendered messages. Saved choices apply across archives and ports for your user account. Refresh other open tabs to pick up changes. Per-message overrides last until you switch messages. Scripts, forms and link navigation are disabled. Some layouts may look different and images on old servers may no longer be available.
+
+## Date range
+
+Expand **Date range** under the search box. **From** and **Through** include the entire selected days in your browser's local time zone. Leave either field blank for an open-ended search or use the same date twice for one day. Dates combine with keywords, labels, Trash and attachment filters. **Clear dates** leaves other filters in place.
+
 ## Attachment search
 
 Expand **Attachments** under the search field. Filter by presence, a partial filename or extension, and minimum or maximum file size. Bounds include both endpoints. Sizes use decoded download bytes, with 1 KB = 1,000 bytes and 1 MB = 1,000,000 bytes. A single file must meet all the criteria. The filters combine with text search and labels.
 
 On first opening an older database, the app needs write access once to build the attachment index from stored messages. Writable databases also store local Trash state.
+
+## Export to Outlook PST
+
+Use a database or GMVault folder as the source. Choose a new destination. The [pstsmith](https://docs.rs/pstsmith/latest/pstsmith/) writer runs locally without Outlook.
+
+    .\gmvault-web.exe export-pst mail.db archive.pst
+    .\gmvault-web.exe export-pst "D:\GMVault\db" archive.pst
+
+For large archives, use **--split** with a new directory. A single PST has a 10 GB limit. Split mode writes numbered files of up to 10 GB each.
+
+    .\gmvault-web.exe export-pst mail.db "D:\OutlookParts" --split
+
+On macOS and Linux use `./gmvault-web`. The command skips local Trash and exports each GMVault ID once. Gmail system labels determine the Outlook folder, with Archive as the fallback. Custom labels are passed to the converter as categories. The converter reads dates from email headers. Folder and category names, message formatting and metadata can differ from Gmail.
+
+Allow space for decoded mail in your system temporary directory as well as the final PST files. These files contain private mail. Keep the original archive for recovery and verify the result before relying on it. Use the GMVault folder export when you need the original message bytes.
 
 ## Export a database to a GMVault folder
 

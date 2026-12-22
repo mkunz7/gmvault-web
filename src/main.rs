@@ -423,6 +423,106 @@ fn purge(
     }
     Ok(())
 }
+// Reparse the original only when the user requests a preview or download.
+fn message_bytes(c: &Connection, paths: Option<&Sources>, id: i64) -> Result<Vec<u8>> {
+    if let Some(map) = paths {
+        let path = map.get(&id).context("Missing source")?;
+        ensure!(path.symlink_metadata()?.is_file(), "Source changed");
+        let bytes = fs::read(path)?;
+        if path.extension().is_some_and(|x| x == "gz") {
+            unpack(&bytes)
+        } else {
+            Ok(bytes)
+        }
+    } else {
+        unpack(&c.query_row("select raw from mail where id=?", [id], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?)
+    }
+}
+
+fn preview(raw: &[u8]) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let m = MessageParser::default()
+        .parse(raw)
+        .context("Invalid mail")?;
+    let html = m
+        .html_body
+        .iter()
+        .filter_map(|&id| match &m.parts.get(id as usize)?.body {
+            mail_parser::PartType::Html(body) => Some(body.as_ref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("<br>");
+    let mut images = std::collections::BTreeMap::new();
+    if !html.is_empty() {
+        for part in &m.parts {
+            let Some(kind) = part.content_type() else {
+                continue;
+            };
+            if !kind.ctype().eq_ignore_ascii_case("image") {
+                continue;
+            }
+            let subtype = kind.subtype().unwrap_or("").to_ascii_lowercase();
+            if !matches!(
+                subtype.as_str(),
+                "png" | "jpeg" | "jpg" | "gif" | "webp" | "avif" | "bmp" | "apng"
+            ) {
+                continue;
+            }
+            let cid = part
+                .content_id()
+                .map(|id| format!("cid:{}", id.trim_matches(['<', '>'])));
+            for key in [cid.as_deref(), part.content_location()]
+                .into_iter()
+                .flatten()
+            {
+                images.entry(key.to_owned()).or_insert_with(|| {
+                    format!(
+                        "data:image/{subtype};base64,{}",
+                        STANDARD.encode(part.contents())
+                    )
+                });
+            }
+        }
+    }
+    Ok(json!({"html":html,"images":images}))
+}
+
+fn settings_path() -> Result<std::path::PathBuf> {
+    #[cfg(windows)]
+    let base = env::var_os("APPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(windows))]
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".config")));
+    Ok(base
+        .filter(|dir| dir.is_absolute())
+        .context("Missing user settings directory")?
+        .join("gmvault-web")
+        .join("settings.json"))
+}
+
+fn read_settings() -> Result<Value> {
+    let path = settings_path()?;
+    if !path.try_exists()? {
+        return Ok(json!({"render":false,"external":false}));
+    }
+    let value: Value = serde_json::from_slice(&fs::read(path)?)?;
+    Ok(json!({"render":value["render"]==true,"external":value["external"]==true}))
+}
+
+fn save_settings(render: bool, external: bool) -> Result<()> {
+    let path = settings_path()?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(
+        path,
+        serde_json::to_vec(&json!({"render":render,"external":external}))?,
+    )?;
+    Ok(())
+}
+
 type Reply = (&'static str, Vec<u8>, Option<String>);
 fn api(c: &Connection, paths: Option<&Sources>, url: &str, token: &str) -> Result<Reply> {
     let (route, query) = url.split_once('?').unwrap_or((url, ""));
@@ -441,6 +541,12 @@ fn api(c: &Connection, paths: Option<&Sources>, url: &str, token: &str) -> Resul
  let mut sql="select id,stamp,sender,subject,substr(body,1,160),files!='[]' from mail where 1".to_string();
  sql.push_str(if arg("trash")=="1"{" and id in (select id from deleted)"}else{" and id not in (select id from deleted)"});
  let mut p=Vec::new();
+ for (key,clause) in [("since"," and stamp>=?"),("before"," and stamp<?")]{
+ if !arg(key).is_empty(){
+ sql.push_str(clause);
+ p.push(arg(key).parse::<i64>()?.to_string());
+ }
+ }
  if !arg("q").trim().is_empty(){
  sql.push_str(" and id in (select rowid from search where search match ?)");
  p.push(arg("q").split_whitespace().map(|w|format!("\"{}\"",w.replace('"',"\"\""))).collect::<Vec<_>>().join(" "));
@@ -470,13 +576,9 @@ fn api(c: &Connection, paths: Option<&Sources>, url: &str, token: &str) -> Resul
  json!(rows)
  },
  "/message"=>c.query_row("select recipients,body,(select json_group_array(json_object('name',name,'bytes',bytes) order by part) from attachments where mail_id=mail.id),(select group_concat(name,', ') from tags where id=mail.id) from mail where id=?",[id],|r|Ok(json!({"to":r.get::<_,String>(0)?,"body":r.get::<_,String>(1)?,"files":r.get::<_,String>(2)?,"labels":r.get::<_,Option<String>>(3)?})))?,
+ "/preview"=>preview(&message_bytes(c,paths,id)?)?,
  "/download"=>{
- let raw=if let Some(map)=paths{
- let path=map.get(&id).context("Missing source")?;
- ensure!(path.symlink_metadata()?.is_file(),"Source changed");
- let bytes=fs::read(path)?;
- if path.extension().is_some_and(|x|x=="gz"){unpack(&bytes)?}else{bytes}
- }else{unpack(&c.query_row("select raw from mail where id=?",[id],|r|r.get::<_,Vec<u8>>(0))?)?};
+ let raw=message_bytes(c,paths,id)?;
  let (data,name)=if arg("part").is_empty(){(raw,format!("message-{id}.eml"))}else{
  let m=MessageParser::default().parse(&raw).context("Invalid mail")?;
  let a=m.attachment(arg("part").parse()?).context("Missing attachment")?;
@@ -537,11 +639,7 @@ fn serve(db: &Path, open: bool) -> Result<()> {
             }
         }
     };
-    let token: String = if writable {
-        c.query_row("select hex(randomblob(24))", [], |r| r.get(0))?
-    } else {
-        String::new()
-    };
+    let token: String = c.query_row("select hex(randomblob(24))", [], |r| r.get(0))?;
     let server = Server::http("127.0.0.1:8787")
         .or_else(|_| Server::http("127.0.0.1:0"))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -581,11 +679,27 @@ fn serve(db: &Path, open: bool) -> Result<()> {
                     .iter()
                     .any(|h| h.field.equiv(key) && h.value.as_str() == val)
             };
-            if !writable
+            if (!writable && req.url() != "/settings")
                 || !header("Origin", &format!("http://{host}"))
                 || !header("X-Vault-Token", &token)
             {
                 let _ = req.respond(Response::empty(403));
+                continue;
+            }
+            if req.url() == "/settings" {
+                let status = if !(header("X-Render", "1") || header("X-Render", "0"))
+                    || !(header("X-External", "1") || header("X-External", "0"))
+                {
+                    400
+                } else if let Err(e) =
+                    save_settings(header("X-Render", "1"), header("X-External", "1"))
+                {
+                    eprintln!("Unable to save settings: {e:#}");
+                    500
+                } else {
+                    204
+                };
+                let _ = req.respond(Response::empty(status));
                 continue;
             }
             if req.url() == "/empty-trash" {
@@ -625,12 +739,30 @@ fn serve(db: &Path, open: bool) -> Result<()> {
             let _ = req.respond(Response::empty(status));
             continue;
         }
-        let Ok((mime, data, file)) = api(&c, folder.then_some(&paths), req.url(), &token) else {
+        let result = if req.url().split('?').next() == Some("/settings") {
+            let settings = read_settings().unwrap_or_else(|e| {
+                eprintln!("Cannot read settings: {e:#}");
+                Value::Null
+            });
+            Ok((
+                "application/json",
+                serde_json::to_vec(&json!({"settings":settings,"token":token}))?,
+                None,
+            ))
+        } else {
+            api(
+                &c,
+                folder.then_some(&paths),
+                req.url(),
+                if writable { &token } else { "" },
+            )
+        };
+        let Ok((mime, data, file)) = result else {
             let _ = req.respond(Response::empty(404));
             continue;
         };
         let header = |k: &str, v: &str| Header::from_bytes(k, v).unwrap();
-        let mut res=Response::from_data(data).with_header(header("Content-Type",mime)).with_header(header("Cache-Control","no-store")).with_header(header("X-Content-Type-Options","nosniff")).with_header(header("Content-Security-Policy","default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
+        let mut res=Response::from_data(data).with_header(header("Content-Type",mime)).with_header(header("Cache-Control","no-store")).with_header(header("X-Content-Type-Options","nosniff")).with_header(header("Content-Security-Policy","default-src 'none'; frame-src 'self'; img-src data: https: http:; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
         if let Some(f) = file {
             res.add_header(header(
                 "Content-Disposition",
@@ -662,7 +794,9 @@ fn write_export(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn export(db: &Path, root: &Path) -> Result<()> {
+mod pst;
+
+fn open_archive(db: &Path) -> Result<Connection> {
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ensure!(
         c.query_row("pragma application_id", [], |r| r.get::<_, i64>(0))? == 474001,
@@ -671,6 +805,11 @@ fn export(db: &Path, root: &Path) -> Result<()> {
     if !c.table_exists(None, "deleted")? {
         c.execute_batch("create temp table deleted(id integer primary key)")?;
     }
+    Ok(c)
+}
+
+fn export(db: &Path, root: &Path) -> Result<()> {
+    let c = open_archive(db)?;
     let mut stmt =
         c.prepare("select gm, strftime('%Y-%m',stamp,'unixepoch'),meta,raw from mail where id not in (select id from deleted)")?;
     let mut rows = stmt.query([])?;
@@ -797,9 +936,12 @@ Usage:
   gmvault-web serve PATH [--no-open]           Start the local browser viewer
   gmvault-web import FOLDER DATABASE           Add mail, skipping existing IDs
   gmvault-web export DATABASE FOLDER           Restore mail to month folders
+  gmvault-web export-pst PATH FILE.pst         Export a database or folder to Outlook
+  gmvault-web export-pst PATH DIRECTORY --split  Write numbered PST files
 
 Options:
   --no-open       Print the local URL without launching a browser
+  --split         Write up to 10 GB per PST in a new directory
   -h, --help      Show this help and exit
   -V, --version   Show the installed version and exit
 
@@ -808,6 +950,8 @@ Examples:
   gmvault-web import "Demo Mail" demo.db
   gmvault-web serve demo.db --no-open
   gmvault-web export demo.db "Restored Mail"
+  gmvault-web export-pst demo.db archive.pst
+  gmvault-web export-pst "Demo Mail" pst-parts --split
 
 Press Ctrl+C to stop the viewer. Export skips Trash. Empty Trash permanently
 deletes the trashed messages from the open archive."#;
@@ -824,15 +968,68 @@ fn main() -> Result<()> {
             println!("GMVault Web {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        [cmd] if cmd == "serve" || cmd == "import" || cmd == "export" => bail!(
-            "Missing arguments for {}. Run gmvault-web --help.",
-            cmd.to_string_lossy()
-        ),
+        [cmd] if cmd == "serve" || cmd == "import" || cmd == "export" || cmd == "export-pst" => {
+            bail!(
+                "Missing arguments for {}. Run gmvault-web --help.",
+                cmd.to_string_lossy()
+            )
+        }
         [cmd, root, db] if cmd == "import" => import(Path::new(root), Path::new(db)),
+        [cmd, input, dest] if cmd == "export-pst" => {
+            pst::export(Path::new(input), Path::new(dest), false)
+        }
+        [cmd, input, dest, opt] if cmd == "export-pst" && opt == "--split" => {
+            pst::export(Path::new(input), Path::new(dest), true)
+        }
         [cmd, db, root] if cmd == "export" => export(Path::new(db), Path::new(root)),
         [cmd, db] if cmd == "serve" => serve(Path::new(db), true),
         [cmd, db, opt] if cmd == "serve" && opt == "--no-open" => serve(Path::new(db), false),
         [db] => serve(Path::new(db), true),
         _ => bail!("Invalid arguments. Run gmvault-web --help."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_ranges_include_start_and_exclude_next_midnight() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("create table mail(id integer primary key,stamp integer,sender text default '',subject text default '',body text default '',files text default '[]');
+        create table deleted(id integer primary key);
+        insert into mail(id,stamp) values(1,-1),(2,0),(3,86399),(4,86400);")?;
+        let ids = |query: &str| -> Result<Vec<i64>> {
+            let (_, data, _) = api(&db, None, &format!("/list?{query}"), "")?;
+            let rows: Vec<Value> = serde_json::from_slice(&data)?;
+            Ok(rows.iter().map(|row| row["id"].as_i64().unwrap()).collect())
+        };
+        assert_eq!(ids("since=0&before=86400")?, vec![3, 2]);
+        assert_eq!(ids("since=0")?, vec![4, 3, 2]);
+        assert_eq!(ids("before=0")?, vec![1]);
+        assert_eq!(ids("since=0&before=86400&offset=1")?, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_keeps_text_only_messages_plain() {
+        let value = preview(b"Subject: Test\r\nContent-Type: text/plain\r\n\r\nHello").unwrap();
+        assert_eq!(value["html"], "");
+    }
+
+    #[test]
+    fn preview_resolves_related_image() {
+        let raw = concat!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/html\r\n\r\n<img src='cid:logo'>\r\n",
+            "--x\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\niVBORw==\r\n--x--\r\n"
+        );
+        let value = preview(raw.as_bytes()).unwrap();
+        assert!(value["html"].as_str().unwrap().contains("cid:logo"));
+        assert_eq!(
+            value["images"]["cid:logo"],
+            "data:image/png;base64,iVBORw=="
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name="gmvault-web"
-version="0.2.1"
+version="0.3.0"
 edition="2024"
 
 [dependencies]
@@ -12,3 +12,5 @@ tiny_http="0.12"
 url="2"
 walkdir="2"
 anyhow="1"
+base64 = "0.22"
+pstsmith = "0.1.2"

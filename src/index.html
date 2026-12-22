@@ -31,7 +31,10 @@ article{border-top:1px solid #dde5e6;margin:22px 0;padding-top:24px;white-space:
 @media(max-width:700px){body{grid-template-columns:100%}main,body.read section{display:none}body.read main,#back{display:block}}
 details{margin-top:10px;color:#196657}
 summary{cursor:pointer;font-weight:600}
-#filters{display:grid;gap:8px;margin-top:10px}
+#filters,#dates{display:grid;gap:8px;margin-top:10px}
+#dates label{display:grid;grid-template-columns:4em minmax(0,1fr);align-items:center}
+#dates input{padding:7px;min-width:0}
+#dates button{padding:6px;background:#edf6f3}
 #filters div{display:flex;gap:6px}
 #filters input,select{min-width:0;padding:8px;border:1px solid #dae4e5;border-radius:7px;font:inherit;background:white;color:#202c36}
 #filters button{padding:5px;background:#edf6f3}
@@ -41,10 +44,37 @@ header{overflow:auto;flex-shrink:0;max-height:70dvh}
 #notice button{color:#88dec3;font-weight:bold}
 #empty{background:#fff0ee;color:#a53632;font-weight:600;width:100%;margin:6px 0}
 #empty:hover{background:#ffe0dc}
+#renderBar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
+#renderBar button{font-size:13px;background:#edf6f3;color:#146b5d;padding:8px 12px}
+#renderBar button:first-child{background:#205c53;color:white}
+#renderBar button:hover{filter:brightness(.94)}
+#preview{width:100%;height:70dvh;border:1px solid #d9e5e2;border-radius:8px;background:white}
+.searchLine{display:flex;gap:6px;align-items:center}
+.searchLine input{min-width:0}
+#settingsBtn{display:flex;align-items:center;gap:5px;color:#205c53;font-weight:600;padding:9px 5px}
+#settingsBtn svg{width:18px;color:inherit}
+#settings{border:0;border-radius:16px;padding:24px;width:min(420px,94vw);color:inherit;box-shadow:0 16px 60px #12282938}
+#settings::backdrop{background:#10293266}
+#settings h2{margin:0 0 8px;font-size:22px}
+#settings label{display:flex;align-items:center;justify-content:space-between;gap:16px;font-weight:600;cursor:pointer;margin-top:20px}
+#settings input{appearance:none;width:40px;flex:none;height:24px;border-radius:20px;background:#79878b;padding:3px;margin:0;cursor:pointer}
+#settings input:before{content:'';display:block;width:18px;height:18px;background:white;border-radius:50%}
+#settings input:checked{background:#205c53}
+#settings input:checked:before{transform:translateX(16px)}
+#settings footer{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
+#settings button[type=submit]{background:#205c53;color:white;padding:10px 16px}
+#settingsError{color:#a53632}
 </style>
 <aside><strong><svg viewBox="0 0 28 28"><rect x="2" y="5" width="24" height="18" rx="4"/><path d="M3 7l11 9L25 7"/></svg>Vault</strong><div id=folders></div></aside>
-<section><header><input type=search placeholder="Search mail" aria-label="Search mail">
-<details><summary>Attachments</summary>
+<section><header><div class=searchLine><input type=search placeholder="Search mail" aria-label="Search mail">
+<button id=settingsBtn aria-haspopup=dialog disabled><svg aria-hidden=true viewBox="0 0 24 24"><path d="M3 6h7m4 0h7M3 12h2m4 0h12M3 18h12m4 0h2"/><circle cx="12" cy="6" r="2"/><circle cx="7" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg>Settings</button></div>
+<details><summary id=dateSummary>Date range</summary>
+<form id=dates>
+<label>From<input id=since type=date max="9999-12-31"></label>
+<label>Through<input id=through type=date max="9999-12-31"></label>
+<button type=reset>Clear dates</button>
+</form></details>
+<details><summary id=attachmentSummary>Attachments</summary>
 <form id=filters>
 <select id=has aria-label="Attachment presence"><option value="">All messages</option><option value=yes>With attachments</option><option value=no>Without attachments</option></select>
 <input id=filename placeholder="Filename or extension, e.g. .pdf" aria-label="Attachment filename">
@@ -55,9 +85,51 @@ header{overflow:auto;flex-shrink:0;max-height:70dvh}
 </form></details><nav><button id=menu aria-label="Labels">☰</button><b id=title></b><small id=range></small><button id=prev aria-label="Previous page">‹</button><button id=next aria-label="Next page">›</button></nav><button hidden id=empty>Empty Trash</button></header><div id=rows></div></section>
 <main><button id=back>‹ Messages</button><div id=reader></div></main>
 <div id=notice hidden role=status></div>
+<dialog id=settings aria-labelledby=settingsTitle>
+<form id=preferences>
+<h2 id=settingsTitle>Reading settings</h2>
+<p>Defaults for all archives on this computer under your user account.</p>
+<label>Render HTML by default<input type=checkbox role=switch id=autoRender></label>
+<p>Plain-text messages stay in text view.</p>
+<label>Load external images by default<input type=checkbox role=switch id=autoExternal aria-describedby=imageWarning></label>
+<p id=imageWarning>Applies whenever HTML is rendered, including automatic previews. Image requests can reveal your IP address and when you opened a message.</p>
+<p id=settingsError role=alert></p>
+<footer><button type=button id=cancelSettings>Cancel</button><button type=submit>Save settings</button></footer>
+</form>
+</dialog>
 <script>
 const $=s=>document.querySelector(s), rows=$('#rows'),reader=$('#reader'),input=$('input')
 let trash=false,token='',busy=false,noticeTimer
+let defaults={render:false,external:false},settingsToken='',applyReadingDefaults
+const settings=$('#settings')
+async function loadSettings(){
+ const d=await get('settings')
+ settingsToken=d.token
+ if(d.settings)defaults=d.settings
+ $('#settingsBtn').disabled=false
+}
+$('#settingsBtn').onclick=()=>{
+ $('#autoRender').checked=defaults.render
+ $('#autoExternal').checked=defaults.external
+ $('#settingsError').textContent=''
+ settings.showModal()
+}
+$('#cancelSettings').onclick=()=>settings.close()
+$('#preferences').onsubmit=async e=>{
+ e.preventDefault()
+ const next={render:$('#autoRender').checked,external:$('#autoExternal').checked}
+ const save=$('#settings button[type=submit]')
+ save.disabled=true
+ try{
+  const r=await fetch('/settings',{method:'POST',headers:{'X-Vault-Token':settingsToken,'X-Render':String(+next.render),'X-External':String(+next.external)}})
+  if(!r.ok)throw Error()
+  const previous=defaults
+  defaults=next
+  settings.close()
+  applyReadingDefaults?.(previous)
+ }catch{$('#settingsError').textContent='Could not save settings. Refresh and try again.'}
+ finally{save.disabled=false}
+}
 let trashCount=0,revision=''
 const empty=$('#empty')
 empty.onclick=async()=>{
@@ -110,6 +182,107 @@ async function get(path,args={}){
  return r.json()
 }
 function download(name,id,part=''){add(reader,'a',name).href='/download?'+new URLSearchParams({id,part})}
+// Parse in an inert template. Only the sandboxed frame receives email markup.
+function emailDocument(data,remote){
+ const template=document.createElement('template')
+ template.innerHTML=data.html
+ const allowed=new Set('a abbr address article aside b bdi bdo big blockquote br caption center code col colgroup dd del div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hr i img ins kbd li main mark ol p pre q s section small span strike strong style sub sup table tbody td tfoot th thead tr tt u ul wbr'.split(' '))
+ const attrs=new Set('align alt bgcolor border cellpadding cellspacing class color colspan dir face height id lang rowspan size style title valign width'.split(' '))
+ let external=false
+ function imageSource(value){
+  let key=value.trim()
+  if(/^cid:/i.test(key)){
+   key='cid:'+key.slice(4)
+   try{key=decodeURIComponent(key)}catch{}
+  }
+  if(Object.hasOwn(data.images,key))return data.images[key]
+  if(/^data:image\/(png|jpe?g|gif|webp|avif|bmp|apng);base64,/i.test(key))return key
+  if(key.startsWith('//'))key='https:'+key
+  if(/^https?:\/\//i.test(key)){
+   external=true
+   if(remote)return key
+  }
+  return ''
+ }
+ for(const el of template.content.querySelectorAll('*')){
+  if(el.namespaceURI!=='http://www.w3.org/1999/xhtml'||!allowed.has(el.localName)){
+   el.remove()
+   continue
+  }
+  for(const attr of [...el.attributes]){
+   const name=attr.name
+   if((name==='src'&&el.localName==='img')||name==='background'){
+    const url=imageSource(attr.value)
+    if(url)el.setAttribute(name,url)
+    else el.removeAttribute(name)
+   }else if(!attrs.has(name))el.removeAttribute(name)
+  }
+  if(el.localName==='img')el.setAttribute('referrerpolicy','no-referrer')
+  if(el.localName==='style'&&/<\/style/i.test(el.textContent))el.remove()
+  if(/url\s*\(/i.test(el.getAttribute('style')||'')||(el.localName==='style'&&/url\s*\(/i.test(el.textContent)))external=true
+ }
+ const policy="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:"+(remote?' https: http:':'')
+ const doc='<!doctype html><meta http-equiv="Content-Security-Policy" content="'+policy+'"><meta name="referrer" content="no-referrer"><style>body{margin:12px;overflow-wrap:anywhere;font:15px/1.5 system-ui}img{max-width:100%;height:auto}</style>'+template.innerHTML
+ return {doc,external}
+}
+function renderControls(id,body){
+ const bar=document.createElement('div')
+ bar.id='renderBar'
+ body.before(bar)
+ const toggle=add(bar,'button','Render email')
+ const images=add(bar,'button','Load external images')
+ images.hidden=true
+ const status=add(bar,'small','')
+ let data,frame
+ function display(remote){
+  const {doc,external}=emailDocument(data,remote)
+  const next=document.createElement('iframe')
+  next.id='preview'
+  next.title='Rendered email'
+  next.setAttribute('sandbox','')
+  next.referrerPolicy='no-referrer'
+  next.srcdoc=doc
+  frame?.remove()
+  frame=next
+  body.after(frame)
+  body.hidden=true
+  toggle.textContent='Show plain text'
+  images.hidden=!external
+  images.textContent=remote?'Block external images':'Load external images'
+  images.onclick=()=>display(!remote)
+  status.textContent=external&&!remote?'Loading images can tell the sender you opened this email.':''
+ }
+ toggle.onclick=async()=>{
+  if(frame){
+   frame.remove()
+   frame=null
+   body.hidden=false
+   images.hidden=true
+   status.textContent=''
+   toggle.textContent='Render email'
+   return
+  }
+  toggle.disabled=true
+  status.textContent='Loading…'
+  try{
+   data??=await get('preview',{id})
+   if(!bar.isConnected)return
+   if(!data.html.trim()){
+    status.textContent='This message only contains plain text.'
+    toggle.hidden=true
+    return
+   }
+   display(defaults.external)
+  }catch{status.textContent='Could not render this message.'}
+  finally{toggle.disabled=false}
+ }
+ applyReadingDefaults=previous=>{
+  if(!bar.isConnected)return
+  if(previous.render!==defaults.render&&Boolean(frame)!==defaults.render)toggle.click()
+  else if(frame&&previous.external!==defaults.external)display(defaults.external)
+ }
+ if(defaults.render)toggle.click()
+}
 async function show(m,btn,focus){
  const current=++selection
  $('#rows .active')?.classList.remove('active');btn.classList.add('active')
@@ -131,7 +304,7 @@ async function show(m,btn,focus){
  add(reader,'p','To: '+d.to)
  download('↓ Original .eml',m.id)
  JSON.parse(d.files).forEach((f,i)=>download('↓ '+f.name+' · '+size(f.bytes),m.id,i))
- add(reader,'article',d.body||'No text body')
+ renderControls(m.id,add(reader,'article',d.body||'No text body'))
  }catch{if(current===selection)reader.textContent='Could not load this message.'}
 }
 function size(n){
@@ -142,6 +315,27 @@ function filters(){
  const bytes=id=>$(id).value===''?'':Math.round(Number($(id).value)*unit)
  return has==='no'?{has}:{has,filename:$('#filename').value.trim(),min:bytes('#min'),max:bytes('#max')}
 }
+// Use calendar midnights in the same local time zone as the displayed dates.
+function dateBounds(from,through){
+ const bounds={}
+ if(from)bounds.since=new Date(from+'T00:00:00').getTime()/1000
+ if(through){
+  const end=new Date(through+'T00:00:00')
+  end.setDate(end.getDate()+1)
+  end.setHours(0,0,0,0)
+  bounds.before=end.getTime()/1000
+ }
+ return bounds
+}
+function updateDates(){
+ const from=$('#since').value,through=$('#through').value
+ const summary=from&&through?from+' – '+through:from?'From '+from:through?'Through '+through:'Date range'
+ $('#dateSummary').textContent=summary
+ input.oninput()
+}
+$('#dates').oninput=updateDates
+$('#dates').onreset=()=>setTimeout(updateDates,0)
+$('#dates').onsubmit=e=>e.preventDefault()
 async function list(start=0){
  const current=++seq;selection++;offset=start
  document.body.classList.remove('read')
@@ -151,10 +345,16 @@ async function list(start=0){
  rows.textContent='Loading…';reader.replaceChildren()
  try{
  const f=filters()
+ $('#range').textContent=''
+ $('#prev').disabled=$('#next').disabled=true
+ const dates=dateBounds($('#since').value,$('#through').value)
+ if(!$('#dates').checkValidity()||dates.since>=dates.before){
+  rows.textContent='Enter valid dates with the start on or before the end.';return
+ }
  if(!$('#filters').checkValidity() || (f.min!=='' && f.max!=='' && f.min>f.max)){
  rows.textContent='Enter a valid size range.';return
  }
- const data=await get('list',{q:input.value,label,offset,trash:+trash,...f})
+ const data=await get('list',{q:input.value,label,offset,trash:+trash,...f,...dates})
  if(current!==seq)return
  if(!data.length&&start>0)return list(start-50)
  rows.replaceChildren();rows.scrollTop=0
@@ -168,14 +368,14 @@ async function list(start=0){
  add(b,'span',(m.files?'📎 ':'')+(m.subject||'(No subject)'))
  add(b,'span',m.snippet.trim())
  b.onclick=()=>show(m,b,true)
- if(!i)show(m,b,false)
+ if(!i&&!matchMedia('(max-width:700px)').matches)show(m,b,false)
  })
  }catch{if(current===seq)rows.textContent='Could not load messages.'}
 }
 function updateFilters(){
  const disabled=$('#has').value==='no'
  for(const el of document.querySelectorAll('#filters input,#unit'))el.disabled=disabled
- $('summary').textContent=Object.values(filters()).some(v=>v!=='')?'Attachments · Filtered':'Attachments'
+ $('#attachmentSummary').textContent=Object.values(filters()).some(v=>v!=='')?'Attachments · Filtered':'Attachments'
  input.oninput()
 }
 $('#filters').oninput=updateFilters
@@ -206,5 +406,6 @@ async function refresh(){
  d.labels.forEach(l=>folder(...l))
  await list(offset)
 }
-refresh().catch(()=>rows.textContent='Could not open archive.')
+loadSettings().catch(()=>{ $('#settingsBtn').title='Settings unavailable. Refresh to retry.' })
+ .then(refresh).catch(()=>rows.textContent='Could not open archive.')
 </script></html>
