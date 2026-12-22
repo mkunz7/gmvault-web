@@ -65,6 +65,7 @@ jobs:
         shell: bash
         run: |
           set -eu
+          cargo test --locked --release --target "${{ matrix.target }}"
           mkdir sample
           printf 'Subject: Test\r\n\r\nHello\r\n' > sample/123.eml
           exe=target/${{ matrix.target }}/release/gmvault-web
@@ -72,6 +73,8 @@ jobs:
           "$exe" -h | grep -F 'gmvault-web export'
           test "$("$exe" --version)" = "GMVault Web ${RELEASE_TAG#v}"
           "$exe" import sample test.db
+          "$exe" export-pst test.db sample.pst
+          test -s sample.pst
           "$exe" export test.db restored
           gzip -dc restored/*/123.eml.gz | cmp sample/123.eml -
       - uses: actions/upload-artifact@v4
