@@ -1,0 +1,592 @@
+use anyhow::{Context, Result, bail, ensure};
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+use mail_parser::{Address, MessageParser, MimeHeaders};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::Path,
+    process::Command,
+};
+use tiny_http::{Header, Response, Server};
+
+fn addresses(a: Option<&Address>) -> String {
+    a.into_iter()
+        .flat_map(|a| a.iter())
+        .map(|a| match (a.name(), a.address()) {
+            (Some(n), Some(e)) => format!("{n} <{e}>"),
+            (n, e) => n.or(e).unwrap_or_default().into(),
+        })
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+fn unpack(data: &[u8]) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    MultiGzDecoder::new(data).read_to_end(&mut raw)?;
+    Ok(raw)
+}
+fn source(path: &Path, gz: bool, store: bool) -> Result<(Vec<u8>, Vec<u8>, Value)> {
+    let bytes = fs::read(path)?;
+    let (packed, raw, meta) = if gz {
+        let raw = unpack(&bytes)?;
+        (
+            if store { bytes } else { vec![] },
+            raw,
+            path.with_extension("").with_extension("meta"),
+        )
+    } else {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if store {
+            enc.write_all(&bytes)?;
+        }
+        (enc.finish()?, bytes, path.with_extension("meta"))
+    };
+    let v = if meta.try_exists()? {
+        serde_json::from_slice(&fs::read(meta)?)?
+    } else {
+        Value::Null
+    };
+    Ok((packed, raw, v))
+}
+fn index_parts(c: &Connection, id: i64, m: &mail_parser::Message<'_>) -> Result<()> {
+    for (part, a) in m.attachments().enumerate() {
+        c.prepare_cached("insert into attachments values(?,?,?,?)")?
+            .execute(params![
+                id,
+                part,
+                a.attachment_name().unwrap_or("attachment"),
+                a.contents().len()
+            ])?;
+    }
+    Ok(())
+}
+
+fn upgrade(c: &mut Connection) -> Result<()> {
+    let tx = c.transaction()?;
+    tx.execute_batch("create table attachments(mail_id integer,part integer,name text,bytes integer,primary key(mail_id,part)) without rowid;
+ create index attachment_size on attachments(bytes,mail_id);")?;
+    {
+        let mut stmt = tx.prepare("select id,raw from mail where files!='[]'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw = unpack(&row.get::<_, Vec<u8>>(1)?)?;
+            let m = MessageParser::default()
+                .parse(&raw)
+                .context("Invalid archived mail")?;
+            index_parts(&tx, row.get(0)?, &m)?;
+        }
+    }
+    tx.execute_batch("pragma user_version=1")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn needs_upgrade(c: &Connection) -> Result<bool> {
+    Ok(c.query_row("pragma user_version", [], |r| r.get::<_, i64>(0))? == 0)
+}
+fn import(root: &Path, db: &Path) -> Result<()> {
+    ensure!(root.is_dir(), "Expected an export directory");
+    scan(root, &mut Connection::open(db)?, None)
+}
+type Sources = std::collections::HashMap<i64, std::path::PathBuf>;
+fn scan(root: &Path, c: &mut Connection, mut paths: Option<&mut Sources>) -> Result<()> {
+    let version: i64 = c.query_row("pragma application_id", [], |r| r.get(0))?;
+    ensure!(
+        version == 474001
+            || (version == 0
+                && c.query_row("select count(*) from sqlite_master", [], |r| r
+                    .get::<_, i64>(0))?
+                    == 0),
+        "Unrelated database"
+    );
+    c.execute_batch("pragma cache_size=-65536;
+ begin;
+ pragma application_id=474001;
+ create table if not exists mail(id integer primary key,gm text unique,stamp integer,sender text,recipients text,subject text,body text,files text,meta text,raw blob);
+ create index if not exists chronology on mail(stamp,id);
+ create table if not exists tags(name text,id integer,primary key(name,id)) without rowid;
+ create index if not exists by_id on tags(id);
+ create virtual table if not exists search using fts5(sender,recipients,subject,body,content='mail',content_rowid='id');
+ commit;")?;
+    if needs_upgrade(&c)? {
+        upgrade(c)?;
+    }
+    let (mut added, mut skipped, mut failed) = (0, 0, 0);
+    let mut tx = c.transaction()?;
+    let folder_mode = paths.is_some();
+    for item in walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| folder_mode || !e.file_name().eq_ignore_ascii_case(TRASH))
+    {
+        let e = match item {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("{err}");
+                failed += 1;
+                continue;
+            }
+        };
+        if !e.file_type().is_file() {
+            continue;
+        }
+        let path = e.path();
+        let name = e.file_name().to_string_lossy();
+        let gz = name.ends_with(".eml.gz");
+        let Some(key) = name
+            .strip_suffix(".eml.gz")
+            .or_else(|| name.strip_suffix(".eml"))
+        else {
+            if name.ends_with(".crypt.gz") || name.ends_with(".crypt") {
+                failed += 1;
+                eprintln!("Encrypted: {}", path.display())
+            }
+            continue;
+        };
+        if tx
+            .prepare_cached("select 1 from mail where gm=?")?
+            .exists([key])?
+        {
+            skipped += 1;
+            continue;
+        }
+        let (packed, raw, v) = match source(path, gz, paths.is_none()) {
+            Ok(x) => x,
+            Err(err) => {
+                failed += 1;
+                eprintln!("{}: {err}", path.display());
+                continue;
+            }
+        };
+        let Some(m) = MessageParser::default().parse(&raw) else {
+            failed += 1;
+            eprintln!("Cannot parse {}", path.display());
+            continue;
+        };
+        let stamp = v["internal_date"]
+            .as_i64()
+            .or_else(|| m.date().map(|d| d.to_timestamp()))
+            .unwrap_or_default();
+        let recipients = [m.to(), m.cc(), m.bcc()]
+            .into_iter()
+            .flatten()
+            .map(|a| addresses(Some(a)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = (0..m.text_body_count())
+            .filter_map(|i| m.body_text(i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files = m
+            .attachments()
+            .map(|a| a.attachment_name().unwrap_or("attachment"))
+            .collect::<Vec<_>>();
+        tx.prepare_cached("insert into mail(gm,stamp,sender,recipients,subject,body,files,meta,raw) values(?,?,?,?,?,?,?,?,?)")?.execute(params![key,stamp,addresses(m.from()),recipients,m.subject().or(v["subject"].as_str()).unwrap_or(""),body,json!(files).to_string(),v.to_string(),packed])?;
+        let id = tx.last_insert_rowid();
+        if let Some(map) = paths.as_mut() {
+            map.insert(id, path.to_owned());
+            if is_trash(path) {
+                tx.execute("insert into deleted values(?)", [id])?;
+            }
+        }
+        index_parts(&tx, id, &m)?;
+        tx.prepare_cached("insert into search(rowid,sender,recipients,subject,body) select id,sender,recipients,subject,body from mail where id=?")?.execute([id])?;
+        for label in v["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            tx.prepare_cached("insert or ignore into tags values(?,?)")?
+                .execute(params![label.trim_start_matches('\\'), id])?;
+        }
+        added += 1;
+        if added % 500 == 0 {
+            tx.commit()?;
+            println!("{added} imported");
+            tx = c.transaction()?;
+        }
+    }
+    tx.commit()?;
+    println!("{added} imported, {skipped} already present, {failed} failed");
+    if paths.is_some() {
+        ensure!(added > 0, "No readable messages in this folder");
+        return Ok(());
+    }
+    ensure!(failed == 0, "Some files could not be imported");
+    Ok(())
+}
+const TRASH: &str = ".gmvault-trash";
+fn is_trash(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n.eq_ignore_ascii_case(TRASH))
+}
+fn sidecar(path: &Path) -> std::path::PathBuf {
+    if path.extension().is_some_and(|x| x == "gz") {
+        path.with_extension("").with_extension("meta")
+    } else {
+        path.with_extension("meta")
+    }
+}
+fn move_message(path: &Path, root: &Path, delete: bool) -> Result<std::path::PathBuf> {
+    ensure!(
+        is_trash(path) != delete && path.symlink_metadata()?.is_file(),
+        "Message changed"
+    );
+    let parent = path.parent().context("No parent")?;
+    let target = if delete {
+        parent.join(TRASH)
+    } else {
+        parent
+            .parent()
+            .context("Missing original directory")?
+            .to_owned()
+    };
+    ensure!(parent.canonicalize()?.starts_with(root), "Outside archive");
+    if delete && !target.try_exists()? {
+        fs::create_dir(&target)?;
+    }
+    ensure!(
+        target.symlink_metadata()?.is_dir() && target.canonicalize()?.starts_with(root),
+        "Unsafe destination"
+    );
+    let dest = target.join(path.file_name().context("Missing filename")?);
+    let meta = sidecar(path);
+    let dest_meta = sidecar(&dest);
+    let other = if dest.extension().is_some_and(|x| x == "gz") {
+        dest.with_extension("")
+    } else {
+        dest.with_extension("eml.gz")
+    };
+    for file in [&dest, &dest_meta, &other] {
+        ensure!(
+            matches!(file.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "Destination already in use"
+        );
+    }
+    let paired = meta.try_exists()?;
+    if paired {
+        ensure!(meta.symlink_metadata()?.is_file(), "Invalid metadata");
+        fs::rename(&meta, &dest_meta)?;
+    }
+    if let Err(e) = fs::rename(path, &dest) {
+        if paired {
+            fs::rename(&dest_meta, &meta).context("Could not roll back metadata move")?;
+        }
+        return Err(e.into());
+    }
+    Ok(dest)
+}
+
+fn change(
+    c: &Connection,
+    paths: &mut Sources,
+    root: Option<&Path>,
+    id: i64,
+    delete: bool,
+) -> Result<()> {
+    let tx = c.unchecked_transaction()?;
+    let sql = if delete {
+        "insert into deleted select id from mail where id=?"
+    } else {
+        "delete from deleted where id=?"
+    };
+    ensure!(tx.execute(sql, [id])? == 1, "Message state changed");
+    if let Some(root) = root {
+        let path = paths.get_mut(&id).context("Unknown message")?;
+        let dest = move_message(path, root, delete)?;
+        if let Err(e) = tx.commit() {
+            move_message(&dest, root, !delete)?;
+            return Err(e.into());
+        }
+        *path = dest;
+    } else {
+        tx.commit()?;
+    }
+    Ok(())
+}
+type Reply = (&'static str, Vec<u8>, Option<String>);
+fn api(c: &Connection, paths: Option<&Sources>, url: &str, token: &str) -> Result<Reply> {
+    let (route, query) = url.split_once('?').unwrap_or((url, ""));
+    let args =
+        url::form_urlencoded::parse(query.as_bytes()).collect::<std::collections::HashMap<_, _>>();
+    let arg = |k: &str| args.get(k).map(|v| v.as_ref()).unwrap_or("");
+    let id = arg("id").parse::<i64>().unwrap_or(0);
+    let value=match route{
+ "/"=>return Ok(("text/html; charset=utf-8",include_bytes!("index.html").to_vec(),None)),
+ "/labels"=>{
+ let mut s=c.prepare("select name,count(*) from tags where id not in (select id from deleted) group by name order by name collate nocase")?;
+ let labels=s.query_map([],|r|Ok(json!([r.get::<_,String>(0)?,r.get::<_,i64>(1)?])))?.collect::<rusqlite::Result<Vec<_>>>()?;
+ json!({"token":token,"trash":c.query_row("select count(*) from deleted",[],|r|r.get::<_,i64>(0))?,"total":c.query_row("select count(*) from mail where id not in (select id from deleted)",[],|r|r.get::<_,i64>(0))?,"labels":labels})
+ },
+ "/list"=>{
+ let mut sql="select id,stamp,sender,subject,substr(body,1,160),files!='[]' from mail where 1".to_string();
+ sql.push_str(if arg("trash")=="1"{" and id in (select id from deleted)"}else{" and id not in (select id from deleted)"});
+ let mut p=Vec::new();
+ if !arg("q").trim().is_empty(){
+ sql.push_str(" and id in (select rowid from search where search match ?)");
+ p.push(arg("q").split_whitespace().map(|w|format!("\"{}\"",w.replace('"',"\"\""))).collect::<Vec<_>>().join(" "));
+ }
+ if !arg("label").is_empty(){sql.push_str(" and id in (select id from tags where name=?)");p.push(arg("label").to_string());}
+ let name=arg("filename").trim();
+ if arg("has")=="no" {
+ sql.push_str(" and files='[]'");
+ }else if arg("has")=="yes" || !name.is_empty() || !arg("min").is_empty() || !arg("max").is_empty(){
+ sql.push_str(" and id in (select mail_id from attachments where 1");
+ if !name.is_empty(){
+ sql.push_str(" and instr(lower(name),lower(?))>0");
+ p.push(name.to_string());
+ }
+ for (key,clause) in [("min"," and bytes>=?"),("max"," and bytes<=?")]{
+ if !arg(key).is_empty(){
+ sql.push_str(clause);
+ p.push(arg(key).parse::<u64>()?.to_string());
+ }
+ }
+ sql.push(')');
+ }
+ sql.push_str(" order by stamp desc,id desc limit 51 offset ?");
+ p.push(arg("offset").parse::<u32>().unwrap_or(0).to_string());
+ let mut s=c.prepare(&sql)?;
+ let rows=s.query_map(params_from_iter(p),|r|Ok(json!({"id":r.get::<_,i64>(0)?,"date":r.get::<_,i64>(1)?,"from":r.get::<_,String>(2)?,"subject":r.get::<_,String>(3)?,"snippet":r.get::<_,String>(4)?,"files":r.get::<_,bool>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+ json!(rows)
+ },
+ "/message"=>c.query_row("select recipients,body,(select json_group_array(json_object('name',name,'bytes',bytes) order by part) from attachments where mail_id=mail.id),(select group_concat(name,', ') from tags where id=mail.id) from mail where id=?",[id],|r|Ok(json!({"to":r.get::<_,String>(0)?,"body":r.get::<_,String>(1)?,"files":r.get::<_,String>(2)?,"labels":r.get::<_,Option<String>>(3)?})))?,
+ "/download"=>{
+ let raw=if let Some(map)=paths{
+ let path=map.get(&id).context("Missing source")?;
+ ensure!(path.symlink_metadata()?.is_file(),"Source changed");
+ let bytes=fs::read(path)?;
+ if path.extension().is_some_and(|x|x=="gz"){unpack(&bytes)?}else{bytes}
+ }else{unpack(&c.query_row("select raw from mail where id=?",[id],|r|r.get::<_,Vec<u8>>(0))?)?};
+ let (data,name)=if arg("part").is_empty(){(raw,format!("message-{id}.eml"))}else{
+ let m=MessageParser::default().parse(&raw).context("Invalid mail")?;
+ let a=m.attachment(arg("part").parse()?).context("Missing attachment")?;
+ (a.contents().to_vec(),a.attachment_name().unwrap_or("attachment").chars().map(|x|if x.is_ascii_alphanumeric()||"._- ".contains(x){x}else{'_'}).collect())};
+ return Ok(("application/octet-stream",data,Some(name)))
+ },
+ _=>bail!("Unknown route")
+ };
+    Ok(("application/json", serde_json::to_vec(&value)?, None))
+}
+fn serve(db: &Path, open: bool) -> Result<()> {
+    let mut paths = Sources::new();
+    let folder = db.is_dir();
+    let root = if folder {
+        Some(db.canonicalize()?)
+    } else {
+        None
+    };
+    let mut writable = true;
+    let c = if folder {
+        println!("Building temporary search index for {}…", db.display());
+        let mut tmp = Connection::open("")?;
+        tmp.execute_batch("create temp table deleted(id integer primary key)")?;
+        let base = root.as_ref().unwrap();
+        ensure!(
+            !base
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(TRASH)),
+            "Open the parent archive to restore trash"
+        );
+        scan(base, &mut tmp, Some(&mut paths))?;
+
+        tmp
+    } else {
+        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        ensure!(
+            c.query_row("pragma application_id", [], |r| r.get::<_, i64>(0))? == 474001,
+            "Expected a gmvault-web database"
+        );
+        if needs_upgrade(&c)? {
+            println!("Indexing attachments once before opening the archive…");
+            upgrade(&mut Connection::open_with_flags(
+                db,
+                OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?)?;
+        }
+        match Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE) {
+            Ok(rw) => {
+                rw.execute_batch("create table if not exists deleted(id integer primary key)")?;
+                rw
+            }
+            Err(_) => {
+                writable = false;
+                if !c.table_exists(None, "deleted")? {
+                    c.execute_batch("create temp table deleted(id integer primary key)")?;
+                }
+                c
+            }
+        }
+    };
+    let token: String = if writable {
+        c.query_row("select hex(randomblob(24))", [], |r| r.get(0))?
+    } else {
+        String::new()
+    };
+    let server = Server::http("127.0.0.1:8787")
+        .or_else(|_| Server::http("127.0.0.1:0"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let host = server.server_addr().to_string();
+    let url = format!("http://{host}/");
+    println!("Open {url} (Ctrl+C to stop)");
+    if open {
+        #[cfg(windows)]
+        let _ = Command::new("explorer.exe").arg(url).spawn();
+        #[cfg(not(windows))]
+        let _ = Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        })
+        .arg(url)
+        .spawn();
+    }
+    for req in server.incoming_requests() {
+        let post = req.method() == &tiny_http::Method::Post;
+        let valid = (post || req.method() == &tiny_http::Method::Get)
+            && req
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Host") && h.value.as_str() == host)
+            && !req.headers().iter().any(|h| {
+                h.field.equiv("Sec-Fetch-Site")
+                    && matches!(h.value.as_str(), "cross-site" | "same-site")
+            });
+        if !valid {
+            let _ = req.respond(Response::empty(403));
+            continue;
+        }
+        if post {
+            let header = |key: &'static str, val: &str| {
+                req.headers()
+                    .iter()
+                    .any(|h| h.field.equiv(key) && h.value.as_str() == val)
+            };
+            if !writable
+                || !header("Origin", &format!("http://{host}"))
+                || !header("X-Vault-Token", &token)
+            {
+                let _ = req.respond(Response::empty(403));
+                continue;
+            }
+            let (route, id) = req.url().split_once("?id=").unwrap_or(("", ""));
+            let status = match (route, id.parse::<i64>()) {
+                ("/trash" | "/restore", Ok(id)) => {
+                    match change(&c, &mut paths, root.as_deref(), id, route == "/trash") {
+                        Ok(()) => 204,
+                        Err(e) => {
+                            eprintln!("Move failed: {e:#}");
+                            409
+                        }
+                    }
+                }
+                _ => 400,
+            };
+            let _ = req.respond(Response::empty(status));
+            continue;
+        }
+        let Ok((mime, data, file)) = api(&c, folder.then_some(&paths), req.url(), &token) else {
+            let _ = req.respond(Response::empty(404));
+            continue;
+        };
+        let header = |k: &str, v: &str| Header::from_bytes(k, v).unwrap();
+        let mut res=Response::from_data(data).with_header(header("Content-Type",mime)).with_header(header("Cache-Control","no-store")).with_header(header("X-Content-Type-Options","nosniff")).with_header(header("Content-Security-Policy","default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'"));
+        if let Some(f) = file {
+            res.add_header(header(
+                "Content-Disposition",
+                &format!("attachment; filename=\"{f}\""),
+            ));
+        }
+        let _ = req.respond(res);
+    }
+    Ok(())
+}
+// Never replace an existing file, even when resuming a partial export.
+fn write_export(path: &Path, data: &[u8]) -> Result<()> {
+    match fs::File::create_new(path) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(data) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(err.into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(
+                path.symlink_metadata()?.is_file() && fs::read(path)? == data,
+                "Existing file differs. Choose a new export folder"
+            );
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn export(db: &Path, root: &Path) -> Result<()> {
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ensure!(
+        c.query_row("pragma application_id", [], |r| r.get::<_, i64>(0))? == 474001,
+        "Expected a gmvault-web database"
+    );
+    if !c.table_exists(None, "deleted")? {
+        c.execute_batch("create temp table deleted(id integer primary key)")?;
+    }
+    let mut stmt =
+        c.prepare("select gm, strftime('%Y-%m',stamp,'unixepoch'),meta,raw from mail where id not in (select id from deleted)")?;
+    let mut rows = stmt.query([])?;
+    fs::create_dir_all(root)?;
+    let mut count = 0;
+    let mut months = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        ensure!(
+            !key.is_empty() && !key.contains(['/', '\\', ':', '\0']),
+            "Invalid message filename"
+        );
+        let month: String = row.get(1).context("Invalid message date")?;
+        let dir = root.join(&month);
+        if months.insert(month) {
+            fs::create_dir_all(&dir)?;
+            ensure!(
+                dir.symlink_metadata()?.is_dir()
+                    && dir.canonicalize()?.parent() == Some(root.canonicalize()?.as_path()),
+                "Unsafe month directory"
+            );
+        }
+        let meta: String = row.get(2)?;
+        let raw = row.get_ref(3)?.as_blob()?;
+        let save = |suffix: &str, data: &[u8]| {
+            let path = dir.join(format!("{key}.{suffix}"));
+            write_export(&path, data).with_context(|| format!("Cannot export {}", path.display()))
+        };
+        save("eml.gz", raw)?;
+        if meta != "null" {
+            save("meta", meta.as_bytes())?;
+        }
+        count += 1;
+        if count % 1000 == 0 {
+            println!("{count} messages processed");
+        }
+    }
+    println!(
+        "{count} messages exported or verified in {}",
+        root.display()
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let a = env::args_os().skip(1).collect::<Vec<_>>();
+    match a.as_slice() {
+        [cmd, root, db] if cmd == "import" => import(Path::new(root), Path::new(db)),
+        [cmd, db, root] if cmd == "export" => export(Path::new(db), Path::new(root)),
+        [cmd, db] if cmd == "serve" => serve(Path::new(db), true),
+        [cmd, db, opt] if cmd == "serve" && opt == "--no-open" => serve(Path::new(db), false),
+        [db] => serve(Path::new(db), true),
+        _ => bail!(
+            "Usage: gmvault-web import FOLDER DATABASE | gmvault-web export DATABASE FOLDER | gmvault-web serve DATABASE_OR_FOLDER [--no-open]"
+        ),
+    }
+}

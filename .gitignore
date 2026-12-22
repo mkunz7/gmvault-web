@@ -1,0 +1,9 @@
+/data/
+/.tools/
+/target/
+*.db*
+*.sqlite*
+*.exe
+*.eml
+*.eml.gz
+*.meta

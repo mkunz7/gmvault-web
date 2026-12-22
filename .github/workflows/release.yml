@@ -1,0 +1,79 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-22.04
+            platform: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+          - os: macos-15
+            platform: macos-x64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET"
+          name="gmvault-web-$GITHUB_REF_NAME-$PLATFORM"
+          mkdir "$name" dist
+          cp README.md LICENSE "$name/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/gmvault-web.exe" "Open Mail.cmd" "$name/"
+            7z a "dist/$name.zip" "$name"
+          else
+            cp "target/$TARGET/release/gmvault-web" "$name/"
+            tar czf "dist/$name.tar.gz" "$name"
+          fi
+      - name: Test import and export
+        if: matrix.platform != 'macos-x64'
+        shell: bash
+        run: |
+          set -eu
+          mkdir sample
+          printf 'Subject: Test\r\n\r\nHello\r\n' > sample/123.eml
+          exe=target/${{ matrix.target }}/release/gmvault-web
+          "$exe" import sample test.db
+          "$exe" export test.db restored
+          gzip -dc restored/*/123.eml.gz | cmp sample/123.eml -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "GMVault Web $GITHUB_REF_NAME" \
+            --notes "Browse GMVault folders or SQLite archives locally. Includes full-text and attachment search, Trash and Restore, import and export. Extract the archive for your OS and follow README.md. Binaries are unsigned." *

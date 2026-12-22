@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Vault · Mail archive</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#202c36;font:14px "Segoe UI",sans-serif;display:grid;height:100dvh;grid-template-columns:210px minmax(315px,31%) 1fr;overflow:hidden}
+aside{background:#172d32;color:white;padding:26px 14px;overflow:auto}
+strong{display:flex;align-items:center;gap:12px;font-size:23px;letter-spacing:-1px;margin:0 10px 38px}
+svg{width:29px;color:#88dec3;fill:none;stroke:currentColor;stroke-width:1.7}
+button,input{font:inherit;color:inherit;border:0;border-radius:8px;background:none;padding:10px;cursor:pointer}
+button:hover,a:hover{background:#829e9c22}button:disabled{opacity:.3;cursor:default}
+aside button{width:100%;display:flex;text-align:left;gap:6px;align-items:center;color:#d5e5e6;margin:3px 0;overflow-wrap:anywhere}
+aside button.active{background:#315651;color:#b3f4df}
+small,time{font-size:12px;color:#64747e;font-weight:400}aside small{margin-left:auto;color:inherit;opacity:.8}
+h4{text-transform:uppercase;font-size:11px;letter-spacing:1.7px;color:#99b1b6;margin:32px 10px 12px}
+section{display:flex;flex-direction:column;border-right:1px solid #dde5e6;min-height:0}
+header{padding:22px 18px 8px;border-bottom:1px solid #dde5e6}
+input{background:#f0f4f5;width:100%;cursor:text;padding:13px;outline-color:#288974}
+nav{display:flex;align-items:center;gap:3px;margin-top:10px}nav b{margin-right:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav button{font-size:21px;padding:4px 9px}
+#rows,main{overflow:auto}#rows button{display:block;text-align:left;width:100%;padding:17px 18px;border-radius:0;border-bottom:1px solid #e7ecee}
+#rows button.active{background:#e5f5ef;box-shadow:inset 4px 0 #24836e}
+#rows div{display:flex;gap:10px;justify-content:space-between}time{white-space:nowrap}
+#rows b,#rows span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#rows span{margin-top:5px}#rows span:last-child{color:#687681;font-size:13px}
+main{padding:34px clamp(20px,3vw,60px);min-width:0;overflow-wrap:anywhere}
+h1{font-size:25px;letter-spacing:-.6px;line-height:1.3;margin:22px 0}
+p{color:#64747e;line-height:1.55;margin:5px 0}
+a{display:inline-block;text-decoration:none;color:#146b5d;padding:7px 10px;border-radius:6px;background:#edf6f3;margin:4px 5px 4px 0;font-size:13px}
+article{border-top:1px solid #dde5e6;margin:22px 0;padding-top:24px;white-space:pre-wrap;line-height:1.65;font-size:15px}
+#back,#menu{display:none}
+@media(max-width:920px){body{grid-template-columns:36% 1fr}aside{display:none;position:fixed;inset:0 auto 0 0;width:230px;z-index:1;box-shadow:0 0 0 100vw #0003}aside.show,#menu{display:block}}
+@media(max-width:700px){body{grid-template-columns:100%}main,body.read section{display:none}body.read main,#back{display:block}}
+details{margin-top:10px;color:#196657}
+summary{cursor:pointer;font-weight:600}
+#filters{display:grid;gap:8px;margin-top:10px}
+#filters div{display:flex;gap:6px}
+#filters input,select{min-width:0;padding:8px;border:1px solid #dae4e5;border-radius:7px;font:inherit;background:white;color:#202c36}
+#filters button{padding:5px;background:#edf6f3}
+header{overflow:auto;flex-shrink:0;max-height:70dvh}
+.move{float:right;color:#a53632;background:#fff0ee;padding:7px 12px;margin-left:10px}
+#notice{position:fixed;bottom:20px;right:20px;background:#172d32;color:white;padding:10px 18px;border-radius:10px;z-index:2}
+#notice button{color:#88dec3;font-weight:bold}
+</style>
+<aside><strong><svg viewBox="0 0 28 28"><rect x="2" y="5" width="24" height="18" rx="4"/><path d="M3 7l11 9L25 7"/></svg>Vault</strong><div id=folders></div></aside>
+<section><header><input type=search placeholder="Search mail" aria-label="Search mail">
+<details><summary>Attachments</summary>
+<form id=filters>
+<select id=has aria-label="Attachment presence"><option value="">All messages</option><option value=yes>With attachments</option><option value=no>Without attachments</option></select>
+<input id=filename placeholder="Filename or extension, e.g. .pdf" aria-label="Attachment filename">
+<div><input type=number min=0 step=any id=min placeholder="Min size" aria-label="Minimum size"><input type=number min=0 step=any id=max placeholder="Max size" aria-label="Maximum size">
+<select id=unit aria-label="Size unit"><option value=1>Bytes</option><option value=1000 selected>KB</option><option value=1000000>MB</option></select></div>
+<small>Per file, inclusive · 1 KB = 1,000 bytes</small>
+<button type=reset>Clear attachment filters</button>
+</form></details><nav><button id=menu aria-label="Labels">☰</button><b id=title></b><small id=range></small><button id=prev aria-label="Previous page">‹</button><button id=next aria-label="Next page">›</button></nav></header><div id=rows></div></section>
+<main><button id=back>‹ Messages</button><div id=reader></div></main>
+<div id=notice hidden role=status></div>
+<script>
+let trash=false,token='',busy=false,noticeTimer
+async function move(m,deleting){
+ if(busy||!token)return
+ if(deleting&&!confirm('Move “'+(m.subject||'(No subject)')+'” to local Trash? You can restore it later.'))return
+ busy=true
+ const note=$('#notice')
+ clearTimeout(noticeTimer)
+ try{
+ const r=await fetch('/'+(deleting?'trash':'restore')+'?id='+m.id,{method:'POST',headers:{'X-Vault-Token':token}})
+ if(!r.ok)throw Error()
+ note.textContent=deleting?'Moved to Trash. ':'Message restored. '
+ if(deleting)add(note,'button','Undo').onclick=()=>move(m,false)
+ await refresh()
+ }catch{note.textContent='Could not verify the move. Refresh and check the server console.'}
+ finally{
+ busy=false
+ note.hidden=false
+ noticeTimer=setTimeout(()=>note.hidden=true,9000)
+ }
+}
+
+const $=s=>document.querySelector(s), rows=$('#rows'),reader=$('#reader'),input=$('input')
+let label='',offset=0,seq=0,selection=0,timer
+function add(parent,tag,text){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
+async function get(path,args={}){
+ const r=await fetch('/'+path+'?'+new URLSearchParams(args))
+ if(!r.ok)throw Error()
+ return r.json()
+}
+function download(name,id,part=''){add(reader,'a',name).href='/download?'+new URLSearchParams({id,part})}
+async function show(m,btn,focus){
+ const current=++selection
+ $('#rows .active')?.classList.remove('active');btn.classList.add('active')
+ if(focus)document.body.classList.add('read')
+ reader.textContent='Loading…'
+ try{
+ const d=await get('message',{id:m.id})
+ if(current!==selection)return
+ reader.replaceChildren();$('main').scrollTop=0
+ if(token){
+ const action=add(reader,'button',trash?'Restore':'Delete')
+ action.className='move'
+ const deleting=!trash
+ action.onclick=()=>move(m,deleting)
+ }
+ add(reader,'small',new Date(m.date*1000).toLocaleString()+(d.labels?'   ·   '+d.labels:''))
+ add(reader,'h1',m.subject||'(No subject)')
+ add(reader,'b',m.from)
+ add(reader,'p','To: '+d.to)
+ download('↓ Original .eml',m.id)
+ JSON.parse(d.files).forEach((f,i)=>download('↓ '+f.name+' · '+size(f.bytes),m.id,i))
+ add(reader,'article',d.body||'No text body')
+ }catch{if(current===selection)reader.textContent='Could not load this message.'}
+}
+function size(n){
+ return n>=1e6?(n/1e6).toFixed(2)+' MB':n>=1000?(n/1000).toFixed(2)+' KB':n+' B'
+}
+function filters(){
+ const has=$('#has').value,unit=Number($('#unit').value)
+ const bytes=id=>$(id).value===''?'':Math.round(Number($(id).value)*unit)
+ return has==='no'?{has}:{has,filename:$('#filename').value.trim(),min:bytes('#min'),max:bytes('#max')}
+}
+async function list(start=0){
+ const current=++seq;selection++;offset=start
+ document.body.classList.remove('read')
+ $('#title').textContent=trash?'Trash':label||'All mail'
+ rows.textContent='Loading…';reader.replaceChildren()
+ try{
+ const f=filters()
+ if(!$('#filters').checkValidity() || (f.min!=='' && f.max!=='' && f.min>f.max)){
+ rows.textContent='Enter a valid size range.';return
+ }
+ const data=await get('list',{q:input.value,label,offset,trash:+trash,...f})
+ if(current!==seq)return
+ if(!data.length&&start>0)return list(start-50)
+ rows.replaceChildren();rows.scrollTop=0
+ $('#range').textContent=data.length?(offset+1)+'–'+(offset+Math.min(data.length,50)):'0'
+ $('#prev').disabled=!offset;$('#next').disabled=data.length<=50
+ if(!data.length)add(rows,'p','No messages found.').style.padding='16px'
+ data.slice(0,50).forEach((m,i)=>{
+ const b=add(rows,'button',''),line=add(b,'div','')
+ add(line,'b',m.from.split('<')[0].trim()||m.from||'Unknown')
+ add(line,'time',new Date(m.date*1000).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}))
+ add(b,'span',(m.files?'📎 ':'')+(m.subject||'(No subject)'))
+ add(b,'span',m.snippet.trim())
+ b.onclick=()=>show(m,b,true)
+ if(!i)show(m,b,false)
+ })
+ }catch{if(current===seq)rows.textContent='Could not load messages.'}
+}
+function updateFilters(){
+ const disabled=$('#has').value==='no'
+ for(const el of document.querySelectorAll('#filters input,#unit'))el.disabled=disabled
+ $('summary').textContent=Object.values(filters()).some(v=>v!=='')?'Attachments · Filtered':'Attachments'
+ input.oninput()
+}
+$('#filters').oninput=updateFilters
+$('#filters').onreset=()=>setTimeout(updateFilters,0)
+$('#filters').onsubmit=e=>e.preventDefault()
+function folder(name,n,bin=false){
+ const b=add($('#folders'),'button',bin?'Trash':name||'All mail')
+ add(b,'small',n.toLocaleString())
+ if(bin===trash&&label===name)b.className='active'
+ b.onclick=()=>{$('aside .active').classList.remove('active');b.className='active';trash=bin;label=name;$('aside').classList.remove('show');list()}
+}
+$('#menu').onclick=()=>$('aside').classList.toggle('show')
+$('#back').onclick=()=>document.body.classList.remove('read')
+$('#prev').onclick=()=>list(offset-50)
+$('#next').onclick=()=>list(offset+50)
+input.oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>list(),250)}
+async function refresh(){
+ const d=await get('labels')
+ if(token&&token!==d.token){location.reload();return}
+ token=d.token
+ if(label&&!d.labels.some(([name])=>name===label))label=''
+ $('#folders').replaceChildren()
+ folder('',d.total)
+ folder('',d.trash,true)
+ add($('#folders'),'h4','Labels')
+ d.labels.forEach(l=>folder(...l))
+ await list(offset)
+}
+refresh().catch(()=>rows.textContent='Could not open archive.')
+</script></html>
