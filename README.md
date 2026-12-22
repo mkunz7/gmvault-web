@@ -6,6 +6,8 @@ Browse and search a local GMVault backup in your browser. Open a folder directly
 
 ![GMVault Web showing labels, the demo inbox and a winter market email](screenshot.JPG)
 
+Run `gmvault-web --help` (or `-h`) for commands and examples. Use `--version` to check your installed version. In PowerShell use `.\gmvault-web.exe --help`. On macOS and Linux use `./gmvault-web --help`.
+
 ## macOS and Linux
 
 Choose macOS arm64 for Apple Silicon, macOS x64 for Intel, or Linux x64 for 64-bit Intel/AMD Linux. In Terminal, change to the extracted directory and run one of these examples. Replace the example folder with your own backup path.

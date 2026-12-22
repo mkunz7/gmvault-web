@@ -789,17 +789,50 @@ fn interactive() -> Result<()> {
     }
 }
 
+const HELP: &str = r#"Browse a GMVault backup locally or convert it to a SQLite database.
+
+Usage:
+  gmvault-web                                  Choose an archive interactively
+  gmvault-web PATH                             Open a database or mail folder
+  gmvault-web serve PATH [--no-open]           Start the local browser viewer
+  gmvault-web import FOLDER DATABASE           Add mail, skipping existing IDs
+  gmvault-web export DATABASE FOLDER           Restore mail to month folders
+
+Options:
+  --no-open       Print the local URL without launching a browser
+  -h, --help      Show this help and exit
+  -V, --version   Show the installed version and exit
+
+Examples:
+  gmvault-web serve "Demo Mail"
+  gmvault-web import "Demo Mail" demo.db
+  gmvault-web serve demo.db --no-open
+  gmvault-web export demo.db "Restored Mail"
+
+Press Ctrl+C to stop the viewer. Export skips Trash. Empty Trash permanently
+deletes the trashed messages from the open archive."#;
+
 fn main() -> Result<()> {
     let a = env::args_os().skip(1).collect::<Vec<_>>();
+    if a.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("GMVault Web {}\n{HELP}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     match a.as_slice() {
         [] => interactive(),
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("GMVault Web {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        [cmd] if cmd == "serve" || cmd == "import" || cmd == "export" => bail!(
+            "Missing arguments for {}. Run gmvault-web --help.",
+            cmd.to_string_lossy()
+        ),
         [cmd, root, db] if cmd == "import" => import(Path::new(root), Path::new(db)),
         [cmd, db, root] if cmd == "export" => export(Path::new(db), Path::new(root)),
         [cmd, db] if cmd == "serve" => serve(Path::new(db), true),
         [cmd, db, opt] if cmd == "serve" && opt == "--no-open" => serve(Path::new(db), false),
         [db] => serve(Path::new(db), true),
-        _ => bail!(
-            "Usage: gmvault-web import FOLDER DATABASE | gmvault-web export DATABASE FOLDER | gmvault-web serve DATABASE_OR_FOLDER [--no-open]"
-        ),
+        _ => bail!("Invalid arguments. Run gmvault-web --help."),
     }
 }
