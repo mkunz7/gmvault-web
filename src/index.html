@@ -39,6 +39,8 @@ header{overflow:auto;flex-shrink:0;max-height:70dvh}
 .move{float:right;color:#a53632;background:#fff0ee;padding:7px 12px;margin-left:10px}
 #notice{position:fixed;bottom:20px;right:20px;background:#172d32;color:white;padding:10px 18px;border-radius:10px;z-index:2}
 #notice button{color:#88dec3;font-weight:bold}
+#empty{background:#fff0ee;color:#a53632;font-weight:600;width:100%;margin:6px 0}
+#empty:hover{background:#ffe0dc}
 </style>
 <aside><strong><svg viewBox="0 0 28 28"><rect x="2" y="5" width="24" height="18" rx="4"/><path d="M3 7l11 9L25 7"/></svg>Vault</strong><div id=folders></div></aside>
 <section><header><input type=search placeholder="Search mail" aria-label="Search mail">
@@ -50,11 +52,36 @@ header{overflow:auto;flex-shrink:0;max-height:70dvh}
 <select id=unit aria-label="Size unit"><option value=1>Bytes</option><option value=1000 selected>KB</option><option value=1000000>MB</option></select></div>
 <small>Per file, inclusive · 1 KB = 1,000 bytes</small>
 <button type=reset>Clear attachment filters</button>
-</form></details><nav><button id=menu aria-label="Labels">☰</button><b id=title></b><small id=range></small><button id=prev aria-label="Previous page">‹</button><button id=next aria-label="Next page">›</button></nav></header><div id=rows></div></section>
+</form></details><nav><button id=menu aria-label="Labels">☰</button><b id=title></b><small id=range></small><button id=prev aria-label="Previous page">‹</button><button id=next aria-label="Next page">›</button></nav><button hidden id=empty>Empty Trash</button></header><div id=rows></div></section>
 <main><button id=back>‹ Messages</button><div id=reader></div></main>
 <div id=notice hidden role=status></div>
 <script>
+const $=s=>document.querySelector(s), rows=$('#rows'),reader=$('#reader'),input=$('input')
 let trash=false,token='',busy=false,noticeTimer
+let trashCount=0,revision=''
+const empty=$('#empty')
+empty.onclick=async()=>{
+ if(busy||!trash||!token||!trashCount)return
+ const count=trashCount.toLocaleString()
+ if(!confirm('Permanently delete '+count+' message'+(trashCount===1?'':'s')+' and all associated attachments from this archive?\n\nThis empties all of Trash, including messages hidden by filters. This cannot be undone.'))return
+ busy=true
+ empty.disabled=true
+ clearTimeout(noticeTimer)
+ const note=$('#notice')
+ note.hidden=false
+ note.textContent='Emptying Trash…'
+ try{
+ const r=await fetch('/empty-trash',{method:'POST',headers:{'X-Vault-Token':token,'X-Confirm':'empty-trash','X-Trash-Revision':revision}})
+ note.textContent=r.ok?'Trash emptied.':'Trash changed or deletion stopped. Check remaining messages and the server console.'
+ }catch{note.textContent='Could not verify deletion. Refresh to check Trash.'}
+ finally{
+ offset=0
+ try{await refresh()}catch{note.textContent='Refresh to check Trash.'}
+ busy=false
+ empty.disabled=false
+ noticeTimer=setTimeout(()=>note.hidden=true,10000)
+ }
+}
 async function move(m,deleting){
  if(busy||!token)return
  if(deleting&&!confirm('Move “'+(m.subject||'(No subject)')+'” to local Trash? You can restore it later.'))return
@@ -75,7 +102,6 @@ async function move(m,deleting){
  }
 }
 
-const $=s=>document.querySelector(s), rows=$('#rows'),reader=$('#reader'),input=$('input')
 let label='',offset=0,seq=0,selection=0,timer
 function add(parent,tag,text){let el=document.createElement(tag);el.textContent=text;parent.append(el);return el}
 async function get(path,args={}){
@@ -119,6 +145,8 @@ function filters(){
 async function list(start=0){
  const current=++seq;selection++;offset=start
  document.body.classList.remove('read')
+ empty.hidden=!trash||!token||!trashCount
+ empty.textContent='Empty Trash ('+trashCount.toLocaleString()+')'
  $('#title').textContent=trash?'Trash':label||'All mail'
  rows.textContent='Loading…';reader.replaceChildren()
  try{
@@ -168,6 +196,8 @@ async function refresh(){
  const d=await get('labels')
  if(token&&token!==d.token){location.reload();return}
  token=d.token
+ trashCount=d.trash
+ revision=d.revision
  if(label&&!d.labels.some(([name])=>name===label))label=''
  $('#folders').replaceChildren()
  folder('',d.total)

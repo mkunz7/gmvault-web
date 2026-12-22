@@ -4,6 +4,8 @@ Browse and search a local GMVault backup in your browser. Open a folder directly
 
 [Download the latest release](https://github.com/mkunz7/gmvault-web/releases/latest) and extract the archive for your platform. Prebuilt binaries are unsigned. Back up your mail before making changes.
 
+![GMVault Web showing labels, the demo inbox and a winter market email](screenshot.JPG)
+
 ## macOS and Linux
 
 Choose macOS arm64 for Apple Silicon, macOS x64 for Intel, or Linux x64 for 64-bit Intel/AMD Linux. In Terminal, change to the extracted directory and run one of these examples. Replace the example folder with your own backup path.
@@ -17,7 +19,9 @@ Keep the terminal open. If a browser does not launch, open the printed loopback 
 
 ## Windows
 
-Double-click **Open Mail.cmd** to open mail.db. Keep the console open while reading. Ctrl+C stops the viewer. If it is already running, visit http://127.0.0.1:8787/ directly.
+Double-click **gmvault-web.exe** or **Open Mail.cmd**. Type **D** to browse for a database or **F** to choose a folder, then press Enter. You can also paste a path or drag a file or folder into the console. Press Enter on its own to open an existing mail.db beside the executable.
+
+Keep the console open while reading. Close that window or press Ctrl+C to stop its server. Closing the browser tab alone leaves the server running. Each window serves its own archive at the address it prints.
 
 ### PowerShell
 
@@ -27,6 +31,19 @@ Run these in the folder containing gmvault-web.exe. Replace the export path with
     .\gmvault-web.exe serve mail.db
 
 To keep another archive separate, choose another database filename in both commands. You can also drag a database onto the executable. Append --no-open to the serve command to suppress browser launch.
+
+## Try the fictional inbox
+
+From the repository root, use Python 3.9 or newer to generate 24 sample messages with labels and attachments. Choose a new folder so existing mail stays separate.
+
+    python scripts/create_demo.py "Demo Mail"
+
+Open the resulting folder directly in the viewer, or create a standalone database.
+
+    .\gmvault-web.exe import "Demo Mail" demo.db
+    .\gmvault-web.exe serve demo.db
+
+On macOS or Linux use `python3` and `./gmvault-web`.
 
 ## Import and storage
 
@@ -69,5 +86,11 @@ Open a message and choose **Delete**. Confirm the move, then use **Undo** or ope
 
 - In folder mode, the viewer moves the message and any matching metadata into a .gmvault-trash directory beside the message. Restore moves them back. The importer skips those directories. Avoid concurrent edits to the same mail tree.
 - In database mode, Trash is stored in the database. Exports skip trashed messages. Use a new export destination because export never removes existing files. Importing the same ID again does not restore it.
-- Changes affect only the open archive. They do not sync to Gmail, another database, or the original import source. Trash remains recoverable and uses disk space. There is no permanent purge.
+- Changes affect only the open archive. They do not sync to Gmail, another database, or the original import source. Trash remains recoverable until you empty it.
 - Local users and programs with access to the viewer can change the archive. Stop the server when finished.
+
+### Empty Trash
+
+Open Trash and choose **Empty Trash**. Check the total before confirming. This permanently removes all indexed messages in Trash, even those hidden by filters. You cannot undo this action.
+
+Folder mode deletes the trashed email files and their matching metadata. If a file operation fails, earlier deletions may already have completed. Restart the viewer to rescan after an error. Database mode removes messages and related index entries in one transaction. SQLite can reuse freed space without shrinking the database file. This feature does not securely wipe storage, erase backups, or change Gmail. A later import can add messages again if the original files still exist.

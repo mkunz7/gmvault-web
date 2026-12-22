@@ -186,7 +186,10 @@ fn scan(root: &Path, c: &mut Connection, mut paths: Option<&mut Sources>) -> Res
         if let Some(map) = paths.as_mut() {
             map.insert(id, path.to_owned());
             if is_trash(path) {
-                tx.execute("insert into deleted values(?)", [id])?;
+                tx.execute(
+                    "insert into deleted values(?,?)",
+                    params![id, file_stamp(path)?],
+                )?;
             }
         }
         index_parts(&tx, id, &m)?;
@@ -210,7 +213,10 @@ fn scan(root: &Path, c: &mut Connection, mut paths: Option<&mut Sources>) -> Res
     tx.commit()?;
     println!("{added} imported, {skipped} already present, {failed} failed");
     if paths.is_some() {
-        ensure!(added > 0, "No readable messages in this folder");
+        ensure!(
+            added > 0 || failed == 0,
+            "No readable messages in this folder"
+        );
         return Ok(());
     }
     ensure!(failed == 0, "Some files could not be imported");
@@ -288,13 +294,19 @@ fn change(
 ) -> Result<()> {
     let tx = c.unchecked_transaction()?;
     let sql = if delete {
-        "insert into deleted select id from mail where id=?"
+        "insert into deleted(id) select id from mail where id=?"
     } else {
         "delete from deleted where id=?"
     };
     ensure!(tx.execute(sql, [id])? == 1, "Message state changed");
     if let Some(root) = root {
         let path = paths.get_mut(&id).context("Unknown message")?;
+        if delete {
+            tx.execute(
+                "update deleted set stamp=? where id=?",
+                params![file_stamp(path)?, id],
+            )?;
+        }
         let dest = move_message(path, root, delete)?;
         if let Err(e) = tx.commit() {
             move_message(&dest, root, !delete)?;
@@ -303,6 +315,111 @@ fn change(
         *path = dest;
     } else {
         tx.commit()?;
+    }
+    Ok(())
+}
+// Reject confirmations from a stale tab, even if the Trash count is unchanged.
+fn revision(c: &Connection) -> Result<String> {
+    let version: i64 = c.query_row("pragma data_version", [], |r| r.get(0))?;
+    Ok(format!("{}-{version}", c.total_changes()))
+}
+
+fn remove_rows(c: &Connection, id: i64) -> Result<()> {
+    // FTS5 external content needs the original indexed text for deletion.
+    c.prepare_cached(
+        "insert into search(search,rowid,sender,recipients,subject,body)
+ select 'delete',id,sender,recipients,subject,body from mail
+ where id =?1",
+    )?
+    .execute([id])?;
+    for sql in [
+        "delete from attachments where mail_id =?1",
+        "delete from tags where id =?1",
+        "delete from mail where id =?1",
+        "delete from deleted where id=?1",
+    ] {
+        c.prepare_cached(sql)?.execute([id])?;
+    }
+    Ok(())
+}
+fn file_stamp(path: &Path) -> Result<String> {
+    let file = path.symlink_metadata()?;
+    let meta = sidecar(path);
+    let pair = if meta.try_exists()? {
+        let m = meta.symlink_metadata()?;
+        Some((m.len(), m.modified()?))
+    } else {
+        None
+    };
+    Ok(format!("{}:{:?}:{pair:?}", file.len(), file.modified()?))
+}
+fn check_file(path: &Path, root: &Path) -> Result<()> {
+    ensure!(
+        is_trash(path)
+            && path.starts_with(root)
+            && path.symlink_metadata()?.is_file()
+            && path.canonicalize()? == path,
+        "Unsafe or changed Trash file"
+    );
+    Ok(())
+}
+fn purge(
+    c: &mut Connection,
+    paths: &mut Sources,
+    root: Option<&Path>,
+    expected: &str,
+) -> Result<()> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(revision(&tx)? == expected, "Trash changed");
+    let ids = tx
+        .prepare("select id from deleted")?
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some(root) = root else {
+        for id in ids {
+            remove_rows(&tx, id)?;
+        }
+        tx.commit()?;
+        return Ok(());
+    };
+    tx.commit()?;
+    // Validate the whole selection first. Never recursively remove a directory.
+    let mut files = Vec::with_capacity(ids.len());
+    for id in ids {
+        let path = paths.get(&id).context("Missing Trash path")?;
+        check_file(path, root)?;
+        let stamp: String = c
+            .prepare_cached("select stamp from deleted where id=?")?
+            .query_row([id], |r| r.get(0))?;
+        ensure!(
+            stamp == file_stamp(path)?,
+            "Trash file changed since indexing"
+        );
+        let meta = sidecar(path);
+        let paired = meta.try_exists()?;
+        if paired {
+            check_file(&meta, root)?;
+        }
+        files.push((id, paired, stamp));
+    }
+    // Filesystem changes cannot be rolled back. Commit each success independently.
+    for (id, paired, stamp) in files {
+        let path = &paths[&id];
+        check_file(path, root)?;
+        ensure!(
+            stamp == file_stamp(path)?,
+            "Trash file changed during deletion"
+        );
+        let tx = c.transaction()?;
+        remove_rows(&tx, id)?;
+        if paired {
+            let meta = sidecar(path);
+            check_file(&meta, root)?;
+            fs::remove_file(meta)?;
+        }
+        fs::remove_file(path)?;
+        tx.commit()?;
+        paths.remove(&id);
     }
     Ok(())
 }
@@ -318,7 +435,7 @@ fn api(c: &Connection, paths: Option<&Sources>, url: &str, token: &str) -> Resul
  "/labels"=>{
  let mut s=c.prepare("select name,count(*) from tags where id not in (select id from deleted) group by name order by name collate nocase")?;
  let labels=s.query_map([],|r|Ok(json!([r.get::<_,String>(0)?,r.get::<_,i64>(1)?])))?.collect::<rusqlite::Result<Vec<_>>>()?;
- json!({"token":token,"trash":c.query_row("select count(*) from deleted",[],|r|r.get::<_,i64>(0))?,"total":c.query_row("select count(*) from mail where id not in (select id from deleted)",[],|r|r.get::<_,i64>(0))?,"labels":labels})
+ json!({"revision":revision(c)?,"token":token,"trash":c.query_row("select count(*) from deleted",[],|r|r.get::<_,i64>(0))?,"total":c.query_row("select count(*) from mail where id not in (select id from deleted)",[],|r|r.get::<_,i64>(0))?,"labels":labels})
  },
  "/list"=>{
  let mut sql="select id,stamp,sender,subject,substr(body,1,160),files!='[]' from mail where 1".to_string();
@@ -379,10 +496,10 @@ fn serve(db: &Path, open: bool) -> Result<()> {
         None
     };
     let mut writable = true;
-    let c = if folder {
+    let mut c = if folder {
         println!("Building temporary search index for {}…", db.display());
         let mut tmp = Connection::open("")?;
-        tmp.execute_batch("create temp table deleted(id integer primary key)")?;
+        tmp.execute_batch("create temp table deleted(id integer primary key,stamp text)")?;
         let base = root.as_ref().unwrap();
         ensure!(
             !base
@@ -430,7 +547,7 @@ fn serve(db: &Path, open: bool) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let host = server.server_addr().to_string();
     let url = format!("http://{host}/");
-    println!("Open {url} (Ctrl+C to stop)");
+    println!("Open {url} — keep this console open. Close it or press Ctrl+C to stop.");
     if open {
         #[cfg(windows)]
         let _ = Command::new("explorer.exe").arg(url).spawn();
@@ -469,6 +586,27 @@ fn serve(db: &Path, open: bool) -> Result<()> {
                 || !header("X-Vault-Token", &token)
             {
                 let _ = req.respond(Response::empty(403));
+                continue;
+            }
+            if req.url() == "/empty-trash" {
+                let status = if !header("X-Confirm", "empty-trash") {
+                    403
+                } else {
+                    let expected = req
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("X-Trash-Revision"))
+                        .map(|h| h.value.as_str())
+                        .unwrap_or("");
+                    match purge(&mut c, &mut paths, root.as_deref(), expected) {
+                        Ok(()) => 204,
+                        Err(e) => {
+                            eprintln!("Empty Trash stopped: {e:#}");
+                            409
+                        }
+                    }
+                };
+                let _ = req.respond(Response::empty(status));
                 continue;
             }
             let (route, id) = req.url().split_once("?id=").unwrap_or(("", ""));
@@ -577,9 +715,84 @@ fn export(db: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn browse(folder: bool) -> Result<Option<std::path::PathBuf>> {
+    // Only the picker runs in PowerShell. The HTTP server stays in this console.
+    let picker = if folder {
+        r#"
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = 'Select a GMVault mail folder'
+        $dialog.ShowNewFolderButton = $false
+        if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.SelectedPath) }
+    "#
+    } else {
+        r#"
+        $dialog = New-Object System.Windows.Forms.OpenFileDialog
+        $dialog.Title = 'Open a GMVault database'
+        $dialog.Filter = 'Mail databases (*.db;*.sqlite;*.sqlite3)|*.db;*.sqlite;*.sqlite3|All files (*.*)|*.*'
+        if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.FileName) }
+    "#
+    };
+    let script = format!(
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; {picker}"
+    );
+    let shell =
+        std::path::PathBuf::from(env::var_os("SystemRoot").context("Missing Windows directory")?)
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let output = Command::new(shell)
+        .args(["-NoProfile", "-STA", "-Command", &script])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "File picker unavailable. Enter a path instead."
+    );
+    let value = String::from_utf8(output.stdout)?;
+    Ok((!value.is_empty()).then(|| value.into()))
+}
+
+fn interactive() -> Result<()> {
+    println!("GMVault Web\nEnter a database or folder path, or drag it into this window.");
+    #[cfg(windows)]
+    println!("[D] Browse for a database    [F] Browse for a folder");
+    let default = env::current_exe()?.with_file_name("mail.db");
+    loop {
+        if default.is_file() {
+            println!("[Enter] Open {}", default.display());
+        }
+        print!("Archive ([Q] quit): ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        let input = line.trim().trim_matches('"');
+        let path = match input {
+            "q" | "Q" => return Ok(()),
+            "" if default.is_file() => default.clone(),
+            "" => continue,
+            #[cfg(windows)]
+            "d" | "D" | "f" | "F" => match browse(input.eq_ignore_ascii_case("f")) {
+                Ok(Some(path)) => path,
+                Ok(None) => continue,
+                Err(e) => {
+                    eprintln!("{e}");
+                    continue;
+                }
+            },
+            _ => std::path::PathBuf::from(input),
+        };
+        println!("Opening {}", path.display());
+        match serve(&path, true) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("Could not open the archive: {e:#}"),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let a = env::args_os().skip(1).collect::<Vec<_>>();
     match a.as_slice() {
+        [] => interactive(),
         [cmd, root, db] if cmd == "import" => import(Path::new(root), Path::new(db)),
         [cmd, db, root] if cmd == "export" => export(Path::new(db), Path::new(root)),
         [cmd, db] if cmd == "serve" => serve(Path::new(db), true),

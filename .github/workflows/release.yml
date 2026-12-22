@@ -45,7 +45,9 @@ jobs:
           cargo build --locked --release --target "$TARGET"
           name="gmvault-web-$RELEASE_TAG-$PLATFORM"
           mkdir "$name" dist
-          cp README.md LICENSE "$name/"
+          cp README.md LICENSE screenshot.JPG "$name/"
+          mkdir "$name/scripts"
+          cp scripts/create_demo.py "$name/scripts/"
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp "target/$TARGET/release/gmvault-web.exe" "Open Mail.cmd" "$name/"
             7z a "dist/$name.zip" "$name"
